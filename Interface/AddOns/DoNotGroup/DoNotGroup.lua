@@ -1,0 +1,595 @@
+local ADDON_NAME = "DoNotGroup"
+local WINDOW_NAME = "DoNotGroupWindow"
+
+local WINDOW_WIDTH = 640
+local WINDOW_HEIGHT = 440
+local ROW_WIDTH = 560
+local ROW_HEIGHT = 20
+
+local SharedList
+local Settings
+
+local windowFrame
+local statusText
+local filterInput
+local nameHeaderText
+local addedHeaderText
+local scrollChild
+local listScrollFrame
+local autoDeclineCheck
+local addNameInput
+local addReasonInput
+local rowFrames = {}
+local sortBy = "name"
+local sortAscending = true
+local RefreshWindow
+
+local function ChatMessage(text, red, green, blue)
+    if DEFAULT_CHAT_FRAME and DEFAULT_CHAT_FRAME.AddMessage then
+        DEFAULT_CHAT_FRAME:AddMessage(text, red, green, blue)
+    else
+        print(text)
+    end
+end
+
+local function CapitalizeName(name)
+    local capitalizedName = name:gsub("(%S+)", function(word)
+        return word:sub(1, 1):upper() .. word:sub(2):lower()
+    end)
+    return capitalizedName
+end
+
+local function LowerCaseName(name)
+    return name:lower()
+end
+
+local function QuotedName(commandArguments)
+    return commandArguments:match('^"([^"]+)"')
+end
+
+local function SplitNameAndRemainder(commandArguments)
+    local firstName, secondName, remainder = commandArguments:match("^(%S+)%s*(%S*)%s*(.-)$")
+    if not firstName then
+        return nil, nil
+    end
+    if secondName == "" then
+        return firstName, remainder
+    end
+    return firstName .. " " .. secondName, remainder
+end
+
+local function PlayerName()
+    local playerName = UnitName("player")
+    if type(playerName) ~= "string" or playerName == "" then
+        return "unknown"
+    end
+    return playerName
+end
+
+local function CurrentDate()
+    return date("%Y-%m-%d")
+end
+
+local function GetIgnoreEntries()
+    local ignoreEntries = {}
+    if C_FriendList and C_FriendList.GetNumIgnores and C_FriendList.GetIgnoreInfo then
+        for ignoreIndex = 1, C_FriendList.GetNumIgnores() do
+            local ignoreInfo = C_FriendList.GetIgnoreInfo(ignoreIndex)
+            local ignoreName, ignoreNote
+            if type(ignoreInfo) == "table" then
+                ignoreName = ignoreInfo.name
+                ignoreNote = ignoreInfo.note
+            elseif type(ignoreInfo) == "string" then
+                ignoreName = ignoreInfo
+            end
+            if type(ignoreName) == "string" and ignoreName ~= "" then
+                if ignoreNote == "" then
+                    ignoreNote = nil
+                end
+                ignoreEntries[LowerCaseName(ignoreName)] = { name = ignoreName, note = ignoreNote }
+            end
+        end
+    elseif GetNumIgnores and GetIgnoreName then
+        for ignoreIndex = 1, GetNumIgnores() do
+            local ignoreName = GetIgnoreName(ignoreIndex)
+            if type(ignoreName) == "string" and ignoreName ~= "" then
+                ignoreEntries[LowerCaseName(ignoreName)] = { name = ignoreName, note = nil }
+            end
+        end
+    end
+    return ignoreEntries
+end
+
+local function SharedReasonText(sharedEntry)
+    if sharedEntry.reason and sharedEntry.reason ~= "" then
+        return sharedEntry.reason
+    end
+    return "no reason given"
+end
+
+local function BuildCombinedEntries()
+    local combinedEntries = {}
+    for lowerName, ignoreEntry in pairs(GetIgnoreEntries()) do
+        combinedEntries[lowerName] = { key = lowerName, name = ignoreEntry.name, note = ignoreEntry.note, ignored = true, shared = false }
+    end
+    for lowerName, sharedEntry in pairs(SharedList.entries) do
+        local combinedEntry = combinedEntries[lowerName]
+        if combinedEntry then
+            combinedEntry.shared = true
+            combinedEntry.sharedEntry = sharedEntry
+        else
+            combinedEntries[lowerName] = { key = lowerName, name = sharedEntry.name, note = nil, ignored = false, shared = true, sharedEntry = sharedEntry }
+        end
+    end
+    return combinedEntries
+end
+
+local function EntryMatchesFilter(combinedEntry, filterText)
+    if filterText == "" then
+        return true
+    end
+    local searchableTexts = { combinedEntry.name }
+    if combinedEntry.sharedEntry then
+        searchableTexts[#searchableTexts + 1] = combinedEntry.sharedEntry.reason or ""
+    end
+    if combinedEntry.note then
+        searchableTexts[#searchableTexts + 1] = combinedEntry.note
+    end
+    for _, searchText in ipairs(searchableTexts) do
+        if LowerCaseName(searchText):find(filterText, 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
+local function CompareEntries(entryA, entryB)
+    if sortBy == "added" then
+        local addedA = (entryA.sharedEntry and entryA.sharedEntry.addedAt) or ""
+        local addedB = (entryB.sharedEntry and entryB.sharedEntry.addedAt) or ""
+        if addedA ~= addedB then
+            if sortAscending then
+                return addedA < addedB
+            end
+            return addedA > addedB
+        end
+    end
+    local nameA = LowerCaseName(entryA.name)
+    local nameB = LowerCaseName(entryB.name)
+    if sortAscending then
+        return nameA < nameB
+    end
+    return nameA > nameB
+end
+
+local function ReleaseRowFrames()
+    for _, rowFrame in ipairs(rowFrames) do
+        rowFrame:Hide()
+        rowFrame:SetParent(nil)
+    end
+    rowFrames = {}
+end
+
+local function BuildRow(combinedEntry, rowIndex)
+    local rowFrame = CreateFrame("Frame", nil, scrollChild)
+    rowFrame:SetWidth(ROW_WIDTH)
+    rowFrame:SetHeight(ROW_HEIGHT)
+    rowFrame:SetPoint("TOPLEFT", scrollChild, "TOPLEFT", 0, -((rowIndex - 1) * ROW_HEIGHT))
+    rowFrame:EnableMouse(true)
+    rowFrames[#rowFrames + 1] = rowFrame
+
+    local sharedEntry = combinedEntry.sharedEntry
+    rowFrame:SetScript("OnEnter", function()
+        GameTooltip:SetOwner(rowFrame, "ANCHOR_RIGHT")
+        GameTooltip:AddLine(combinedEntry.name)
+        if sharedEntry then
+            GameTooltip:AddLine(SharedReasonText(sharedEntry), 1.0, 0.6, 0.15, true)
+            GameTooltip:AddLine("added by " .. (sharedEntry.addedBy or "unknown") .. " on " .. (sharedEntry.addedAt or "unknown date"))
+        end
+        if combinedEntry.note then
+            GameTooltip:AddLine("ignore note: " .. combinedEntry.note, 0.6, 0.8, 1.0, true)
+        end
+        GameTooltip:Show()
+    end)
+    rowFrame:SetScript("OnLeave", function()
+        GameTooltip:Hide()
+    end)
+
+    local nameText = rowFrame:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+    nameText:SetPoint("LEFT", rowFrame, "LEFT", 4, 0)
+    nameText:SetWidth(140)
+    nameText:SetJustifyH("LEFT")
+    nameText:SetWordWrap(false)
+    nameText:SetText(combinedEntry.name)
+
+    local tagText = rowFrame:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    tagText:SetPoint("LEFT", rowFrame, "LEFT", 148, 0)
+    tagText:SetWidth(56)
+    tagText:SetJustifyH("LEFT")
+    tagText:SetWordWrap(false)
+    if combinedEntry.ignored and combinedEntry.shared then
+        tagText:SetText("both")
+        tagText:SetTextColor(1.0, 0.35, 0.35)
+    elseif combinedEntry.ignored then
+        tagText:SetText("ignored")
+        tagText:SetTextColor(0.6, 0.8, 1.0)
+    else
+        tagText:SetText("shared")
+        tagText:SetTextColor(1.0, 0.6, 0.15)
+    end
+
+    if sharedEntry then
+        local reasonInput = CreateFrame("EditBox", nil, rowFrame, "InputBoxTemplate")
+        reasonInput:SetSize(260, 18)
+        reasonInput:SetPoint("LEFT", rowFrame, "LEFT", 208, 0)
+        reasonInput:SetFontObject("GameFontHighlight")
+        reasonInput:SetAutoFocus(false)
+        reasonInput:SetText(sharedEntry.reason or "")
+        reasonInput:SetScript("OnEnterPressed", function(self)
+            sharedEntry.reason = self:GetText()
+            self:ClearFocus()
+        end)
+        reasonInput:SetScript("OnEscapePressed", function(self)
+            self:SetText(sharedEntry.reason or "")
+            self:ClearFocus()
+        end)
+        reasonInput:SetScript("OnEditFocusLost", function(self)
+            sharedEntry.reason = self:GetText()
+        end)
+    else
+        local noteText = rowFrame:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+        noteText:SetPoint("LEFT", rowFrame, "LEFT", 208, 0)
+        noteText:SetWidth(260)
+        noteText:SetJustifyH("LEFT")
+        noteText:SetWordWrap(false)
+        if combinedEntry.note then
+            noteText:SetText(combinedEntry.note)
+            noteText:SetTextColor(0.8, 0.8, 0.8)
+        end
+    end
+
+    local addedText = rowFrame:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    addedText:SetPoint("LEFT", rowFrame, "LEFT", 472, 0)
+    addedText:SetWidth(60)
+    addedText:SetJustifyH("LEFT")
+    addedText:SetWordWrap(false)
+    if sharedEntry then
+        addedText:SetText(sharedEntry.addedAt or "")
+    end
+
+    if sharedEntry then
+        local removeButton = CreateFrame("Button", nil, rowFrame)
+        removeButton:SetSize(18, 16)
+        removeButton:SetPoint("RIGHT", rowFrame, "RIGHT", -4, 0)
+        removeButton:SetScript("OnClick", function()
+            SharedList.entries[combinedEntry.key] = nil
+            RefreshWindow()
+        end)
+        local removeText = removeButton:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        removeText:SetPoint("CENTER")
+        removeText:SetText("X")
+        removeButton:SetFontString(removeText)
+    end
+end
+
+local function AddStoredEntry(rawName, reason)
+    if type(rawName) ~= "string" or rawName:match("^%s*$") then
+        return nil
+    end
+    local trimmedName = rawName:match("^%s*(.-)%s*$")
+    local displayName = CapitalizeName(trimmedName)
+    SharedList.entries[LowerCaseName(trimmedName)] = {
+        name = displayName,
+        reason = reason or "",
+        addedBy = PlayerName(),
+        addedAt = CurrentDate(),
+    }
+    return displayName
+end
+
+local function AddEntry(commandArguments)
+    local quotedName = QuotedName(commandArguments)
+    local targetName, reason
+    if quotedName then
+        targetName = quotedName
+        reason = commandArguments:match('^"[^"]+"%s*(.-)$')
+    else
+        targetName, reason = SplitNameAndRemainder(commandArguments)
+    end
+    if not targetName then
+        ChatMessage("Usage: /dng <name> <reason> - or /dng alone for the list window")
+        return
+    end
+    local displayName = AddStoredEntry(targetName, reason)
+    ChatMessage("DoNotGroup: " .. displayName .. " added to the shared do-not-group list", 1.0, 0.6, 0.15)
+    if windowFrame and windowFrame:IsShown() then
+        RefreshWindow()
+    end
+end
+
+local function AdoptIgnores()
+    local playerName = PlayerName()
+    local importedCount = 0
+    for lowerName, ignoreEntry in pairs(GetIgnoreEntries()) do
+        if not SharedList.entries[lowerName] then
+            SharedList.entries[lowerName] = {
+                name = ignoreEntry.name,
+                reason = "imported from " .. playerName .. "'s ignore list",
+                addedBy = playerName,
+                addedAt = CurrentDate(),
+            }
+            importedCount = importedCount + 1
+        end
+    end
+    ChatMessage("DoNotGroup: imported " .. importedCount .. " ignore list entries into the shared do-not-group list")
+end
+
+local function CreateWindow()
+    windowFrame = CreateFrame("Frame", WINDOW_NAME, UIParent)
+    windowFrame:SetSize(WINDOW_WIDTH, WINDOW_HEIGHT)
+    windowFrame:SetPoint("CENTER")
+    windowFrame:SetFrameStrata("DIALOG")
+    windowFrame:SetToplevel(true)
+    windowFrame:EnableMouse(true)
+    windowFrame:SetMovable(true)
+    windowFrame:SetClampedToScreen(true)
+    windowFrame:RegisterForDrag("LeftButton")
+    windowFrame:SetScript("OnDragStart", windowFrame.StartMoving)
+    windowFrame:SetScript("OnDragStop", windowFrame.StopMovingOrSizing)
+    windowFrame:Hide()
+    table.insert(UISpecialFrames, WINDOW_NAME)
+
+    local windowBackground = windowFrame:CreateTexture(nil, "BACKGROUND")
+    windowBackground:SetAllPoints(windowFrame)
+    windowBackground:SetColorTexture(0.03, 0.03, 0.03, 0.88)
+
+    local titleStrip = windowFrame:CreateTexture(nil, "BACKGROUND")
+    titleStrip:SetPoint("TOPLEFT", windowFrame, "TOPLEFT", 0, 0)
+    titleStrip:SetPoint("TOPRIGHT", windowFrame, "TOPRIGHT", 0, 0)
+    titleStrip:SetHeight(26)
+    titleStrip:SetColorTexture(0.12, 0.12, 0.12, 0.95)
+
+    local titleText = windowFrame:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    titleText:SetPoint("LEFT", titleStrip, "LEFT", 10, 0)
+    titleText:SetText(ADDON_NAME)
+
+    local closeButton = CreateFrame("Button", nil, windowFrame, "UIPanelCloseButton")
+    closeButton:SetPoint("TOPRIGHT", windowFrame, "TOPRIGHT", -2, -2)
+    closeButton:SetScript("OnClick", function()
+        windowFrame:Hide()
+    end)
+
+    statusText = windowFrame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    statusText:SetPoint("TOPLEFT", windowFrame, "TOPLEFT", 12, -32)
+    statusText:SetJustifyH("LEFT")
+
+    local filterLabel = windowFrame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    filterLabel:SetPoint("TOPRIGHT", windowFrame, "TOPRIGHT", -160, -34)
+    filterLabel:SetText("Filter:")
+
+    filterInput = CreateFrame("EditBox", nil, windowFrame, "InputBoxTemplate")
+    filterInput:SetSize(120, 16)
+    filterInput:SetPoint("TOPRIGHT", windowFrame, "TOPRIGHT", -34, -40)
+    filterInput:SetFontObject("GameFontHighlightSmall")
+    filterInput:SetAutoFocus(false)
+    filterInput:SetScript("OnTextChanged", function()
+        RefreshWindow()
+    end)
+
+    local nameHeaderButton = CreateFrame("Button", nil, windowFrame)
+    nameHeaderButton:SetSize(140, 16)
+    nameHeaderButton:SetPoint("TOPLEFT", windowFrame, "TOPLEFT", 12, -76)
+    nameHeaderText = nameHeaderButton:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    nameHeaderText:SetPoint("LEFT", nameHeaderButton, "LEFT", 4, 0)
+    nameHeaderButton:SetFontString(nameHeaderText)
+    nameHeaderButton:SetScript("OnClick", function()
+        if sortBy == "name" then
+            sortAscending = not sortAscending
+        else
+            sortBy = "name"
+            sortAscending = true
+        end
+        RefreshWindow()
+    end)
+
+    local tagHeaderText = windowFrame:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    tagHeaderText:SetPoint("TOPLEFT", windowFrame, "TOPLEFT", 160, -76)
+    tagHeaderText:SetText("Source")
+
+    local reasonHeaderText = windowFrame:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    reasonHeaderText:SetPoint("TOPLEFT", windowFrame, "TOPLEFT", 220, -76)
+    reasonHeaderText:SetText("Reason")
+
+    local addedHeaderButton = CreateFrame("Button", nil, windowFrame)
+    addedHeaderButton:SetSize(60, 16)
+    addedHeaderButton:SetPoint("TOPLEFT", windowFrame, "TOPLEFT", 484, -76)
+    addedHeaderText = addedHeaderButton:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    addedHeaderText:SetPoint("LEFT", addedHeaderButton, "LEFT", 0, 0)
+    addedHeaderButton:SetFontString(addedHeaderText)
+    addedHeaderButton:SetScript("OnClick", function()
+        if sortBy == "added" then
+            sortAscending = not sortAscending
+        else
+            sortBy = "added"
+            sortAscending = false
+        end
+        RefreshWindow()
+    end)
+
+    listScrollFrame = CreateFrame("ScrollFrame", nil, windowFrame, "UIPanelScrollFrameTemplate")
+    listScrollFrame:SetPoint("TOPLEFT", windowFrame, "TOPLEFT", 12, -96)
+    listScrollFrame:SetPoint("BOTTOMRIGHT", windowFrame, "BOTTOMRIGHT", -32, 62)
+    scrollChild = CreateFrame("Frame", nil, listScrollFrame)
+    scrollChild:SetWidth(ROW_WIDTH)
+    scrollChild:SetHeight(1)
+    listScrollFrame:SetScrollChild(scrollChild)
+
+    addNameInput = CreateFrame("EditBox", nil, windowFrame, "InputBoxTemplate")
+    addNameInput:SetSize(130, 18)
+    addNameInput:SetPoint("BOTTOMLEFT", windowFrame, "BOTTOMLEFT", 54, 34)
+    addNameInput:SetFontObject("GameFontHighlightSmall")
+    addNameInput:SetAutoFocus(false)
+    local addNameLabel = windowFrame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    addNameLabel:SetPoint("RIGHT", addNameInput, "LEFT", -6, 0)
+    addNameLabel:SetText("Name:")
+
+    addReasonInput = CreateFrame("EditBox", nil, windowFrame, "InputBoxTemplate")
+    addReasonInput:SetSize(280, 18)
+    addReasonInput:SetPoint("BOTTOMLEFT", windowFrame, "BOTTOMLEFT", 258, 34)
+    addReasonInput:SetFontObject("GameFontHighlightSmall")
+    addReasonInput:SetAutoFocus(false)
+    local addReasonLabel = windowFrame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    addReasonLabel:SetPoint("RIGHT", addReasonInput, "LEFT", -6, 0)
+    addReasonLabel:SetText("Reason:")
+
+    local function AddFromInputs()
+        local displayName = AddStoredEntry(addNameInput:GetText(), addReasonInput:GetText())
+        if displayName then
+            addNameInput:SetText("")
+            addReasonInput:SetText("")
+            RefreshWindow()
+        end
+    end
+
+    local addButton = CreateFrame("Button", nil, windowFrame, "UIPanelButtonTemplate")
+    addButton:SetSize(52, 22)
+    addButton:SetPoint("BOTTOMRIGHT", windowFrame, "BOTTOMRIGHT", -12, 34)
+    addButton:SetText("Add")
+    addButton:SetScript("OnClick", AddFromInputs)
+    addNameInput:SetScript("OnEnterPressed", function()
+        addReasonInput:SetFocus()
+    end)
+    addReasonInput:SetScript("OnEnterPressed", AddFromInputs)
+
+    local adoptButton = CreateFrame("Button", nil, windowFrame, "UIPanelButtonTemplate")
+    adoptButton:SetSize(110, 22)
+    adoptButton:SetPoint("BOTTOMLEFT", windowFrame, "BOTTOMLEFT", 12, 6)
+    adoptButton:SetText("Adopt ignores")
+    adoptButton:SetScript("OnClick", function()
+        AdoptIgnores()
+        RefreshWindow()
+    end)
+
+    autoDeclineCheck = CreateFrame("CheckButton", nil, windowFrame, "UICheckButtonTemplate")
+    autoDeclineCheck:SetPoint("BOTTOMLEFT", windowFrame, "BOTTOMLEFT", 150, 6)
+    autoDeclineCheck:SetHitRectInsets(0, -80, 0, 0)
+    local autoDeclineLabel = windowFrame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    autoDeclineLabel:SetPoint("LEFT", autoDeclineCheck, "RIGHT", 2, 0)
+    autoDeclineLabel:SetText("Auto-decline")
+    autoDeclineCheck:SetScript("OnClick", function(self)
+        Settings.autoDecline = self:GetChecked() and true or false
+    end)
+end
+
+RefreshWindow = function()
+    if not windowFrame or not windowFrame:IsShown() then
+        return
+    end
+    ReleaseRowFrames()
+    local combinedEntries = BuildCombinedEntries()
+    local totalEntries = 0
+    local sharedOnlyCount = 0
+    local ignoredOnlyCount = 0
+    local bothCount = 0
+    for _, combinedEntry in pairs(combinedEntries) do
+        totalEntries = totalEntries + 1
+        if combinedEntry.ignored and combinedEntry.shared then
+            bothCount = bothCount + 1
+        elseif combinedEntry.ignored then
+            ignoredOnlyCount = ignoredOnlyCount + 1
+        else
+            sharedOnlyCount = sharedOnlyCount + 1
+        end
+    end
+    statusText:SetText(totalEntries .. " blocked players (shared " .. sharedOnlyCount .. ", ignored " .. ignoredOnlyCount .. ", both " .. bothCount .. ")")
+
+    local filterText = LowerCaseName(filterInput:GetText() or "")
+    local displayEntries = {}
+    for _, combinedEntry in pairs(combinedEntries) do
+        if EntryMatchesFilter(combinedEntry, filterText) then
+            displayEntries[#displayEntries + 1] = combinedEntry
+        end
+    end
+    table.sort(displayEntries, CompareEntries)
+    nameHeaderText:SetText("Name" .. (sortBy == "name" and (sortAscending and " ^" or " v") or ""))
+    addedHeaderText:SetText("Added" .. (sortBy == "added" and (sortAscending and " ^" or " v") or ""))
+    for rowIndex, combinedEntry in ipairs(displayEntries) do
+        BuildRow(combinedEntry, rowIndex)
+    end
+    scrollChild:SetHeight(math.max(#displayEntries * ROW_HEIGHT, 1))
+    listScrollFrame:UpdateScrollChildRect()
+    autoDeclineCheck:SetChecked(Settings.autoDecline)
+end
+
+local function ToggleWindow()
+    if not windowFrame then
+        CreateWindow()
+    end
+    if windowFrame:IsShown() then
+        windowFrame:Hide()
+    else
+        windowFrame:Show()
+        RefreshWindow()
+    end
+end
+
+local function HandleGroupInvite(...)
+    local inviterName = ...
+    if not Settings or not Settings.autoDecline then
+        return
+    end
+    if type(inviterName) ~= "string" or inviterName == "" then
+        return
+    end
+    if issecretvalue and issecretvalue(inviterName) then
+        return
+    end
+    local lowerName = LowerCaseName(inviterName)
+    local sharedEntry = SharedList.entries[lowerName]
+    local blocked = sharedEntry ~= nil or GetIgnoreEntries()[lowerName] ~= nil
+    if not blocked then
+        return
+    end
+    DeclineGroup()
+    if StaticPopup_Hide then
+        StaticPopup_Hide("PARTY_INVITE")
+    end
+    local declineSource = "character ignore list"
+    if sharedEntry then
+        declineSource = "shared do-not-group list"
+    end
+    ChatMessage("DoNotGroup: declined group invite from " .. inviterName .. " (" .. declineSource .. ")", 1.0, 0.3, 0.3)
+end
+
+local function HandleSlash(message)
+    local commandArguments = message or ""
+    if commandArguments:match("^%s*$") then
+        ToggleWindow()
+        return
+    end
+    AddEntry(commandArguments)
+end
+
+local eventFrame = CreateFrame("Frame")
+eventFrame:RegisterEvent("ADDON_LOADED")
+eventFrame:RegisterEvent("PARTY_INVITE_REQUEST")
+eventFrame:SetScript("OnEvent", function(self, eventName, ...)
+    if eventName == "ADDON_LOADED" then
+        local loadedAddOnName = ...
+        if loadedAddOnName == ADDON_NAME then
+            DoNotGroupShared = DoNotGroupShared or {}
+            DoNotGroupShared.entries = DoNotGroupShared.entries or {}
+            DoNotGroupShared.settings = DoNotGroupShared.settings or {}
+            DoNotGroupShared.settings.autoDecline = DoNotGroupShared.settings.autoDecline == true
+            DoNotGroupShared.settings.declineWhisper = nil
+            SharedList = DoNotGroupShared
+            Settings = DoNotGroupShared.settings
+        end
+    elseif eventName == "PARTY_INVITE_REQUEST" then
+        HandleGroupInvite(...)
+    end
+end)
+
+SLASH_DONOTGROUP1 = "/dng"
+SLASH_DONOTGROUP2 = "/donotgroup"
+SlashCmdList["DONOTGROUP"] = HandleSlash
