@@ -6,7 +6,7 @@ local MAX_INTERVAL_MINUTES = 60
 local FIRST_CHECK_DELAY_SECONDS = 15
 local POLL_INTERVAL_SECONDS = 30
 local POISON_MIN_LEVEL = 20
-local MAX_BAGGED_ITEM_LABELS = 2
+local MAX_PIECE_LABELS = 2
 local MAX_BAGS = 5
 local INVENTORY_SLOT_MAIN_HAND = 16
 local INVENTORY_SLOT_OFF_HAND = 17
@@ -216,6 +216,19 @@ local FAMILIAR_RECIPES = {
     { scrollName = "Scroll of Rat Familiar", auraNames = { "Rat Familiar" }, strength = 2 },
     { scrollName = "Scroll of Frog Familiar", auraNames = { "Frog Familiar" }, strength = 6 },
     { scrollName = "Scroll of Cat Familiar", auraNames = { "Cat Familiar" }, strength = 12 },
+}
+
+local COMPANION_PET_LINES = {
+    "{pet} wants out",
+    "{pet} is napping",
+    "{pet} scratches at the door",
+    "you smell {pet}",
+    "{pet} has made quite a mess",
+    "{pet} is missing",
+    "{pet} escaped",
+    "{pet} misses you",
+    "{pet} rustles",
+    "{pet} smells food",
 }
 
 local trackedItemNames = {}
@@ -524,7 +537,7 @@ local function BaggedNames(state, entryByItemName, isWanted)
         if entry and not seen[entry] and isWanted(entry) then
             seen[entry] = true
             table.insert(names, baggedItem.name)
-            if #names >= MAX_BAGGED_ITEM_LABELS then break end
+            if #names >= MAX_PIECE_LABELS then break end
         end
     end
     return #names > 0 and table.concat(names, "/") or nil
@@ -553,25 +566,107 @@ local function MissingFamily(family, state)
     return FamilyMatch(family, state.auraIds, state.auraNames) == nil
 end
 
+local function UsableName(value)
+    local secretReadable, isSecret = pcall(issecretvalue, value)
+    if secretReadable and isSecret then return nil end
+    if type(value) == "string" and value ~= "" then return value end
+    return nil
+end
+
+local function ReadPetName(petInfo)
+    if type(petInfo) ~= "table" then return nil end
+    local nameReadable, petName = pcall(function() return petInfo.name end)
+    if not nameReadable then return nil end
+    local usableName = UsableName(petName)
+    if usableName then return usableName end
+    local customReadable, customName = pcall(function() return petInfo.customName end)
+    if not customReadable then return nil end
+    return UsableName(customName)
+end
+
+local function PickRandomIndex(count)
+    if type(count) ~= "number" or count < 1 then return nil end
+    local pickReadable, index = pcall(math.random, count)
+    if not pickReadable or type(index) ~= "number" then return nil end
+    return index
+end
+
+local function MissingCompanionPetPiece()
+    if not (C_PetJournal and C_PetJournal.GetOwnedPetIDs and C_PetJournal.IsCurrentlySummoned) then return nil end
+    local ownedReadable, ownedPetIDs = pcall(C_PetJournal.GetOwnedPetIDs)
+    if not ownedReadable or type(ownedPetIDs) ~= "table" then return nil end
+    local countReadable, ownedCount = pcall(function() return #ownedPetIDs end)
+    if not countReadable or type(ownedCount) ~= "number" or ownedCount == 0 then return nil end
+    local summonedReadable, petSummoned = pcall(function()
+        for _, petID in ipairs(ownedPetIDs) do
+            if C_PetJournal.IsCurrentlySummoned(petID) then return true end
+        end
+        return false
+    end)
+    if not summonedReadable or petSummoned then return nil end
+    local summonablePetIds, summonableCount = ownedPetIDs, ownedCount
+    if C_PetJournal.GetPetSummonInfo then
+        summonablePetIds, summonableCount = {}, 0
+        for _, petID in ipairs(ownedPetIDs) do
+            local summonReadable, isSummonable = pcall(function()
+                local summonable = C_PetJournal.GetPetSummonInfo(petID)
+                return not (issecretvalue and issecretvalue(summonable) or false) and summonable == true
+            end)
+            if summonReadable and isSummonable then
+                summonableCount = summonableCount + 1
+                summonablePetIds[summonableCount] = petID
+            end
+        end
+    end
+    if summonableCount == 0 then return nil end
+    local petName = nil
+    local startIndex = PickRandomIndex(summonableCount)
+    if startIndex then
+        for offset = 0, summonableCount - 1 do
+            local petID = summonablePetIds[(startIndex + offset - 1) % summonableCount + 1]
+            local infoReadable, petInfo = pcall(C_PetJournal.GetPetInfoTableByPetID, petID)
+            if infoReadable then petName = ReadPetName(petInfo) end
+            if petName then break end
+        end
+    end
+    if not petName then petName = "companion pet" end
+    local template = COMPANION_PET_LINES[PickRandomIndex(#COMPANION_PET_LINES)] or COMPANION_PET_LINES[1]
+    return (template:gsub("{pet}", petName))
+end
+
 local function MissingLabels(state)
-    local labels = {}
+    local labels, ownLineLabels = {}, {}
     for _, category in ipairs(CATEGORIES) do
         if GetCategoryEnabled(category) then
             local checked, label = pcall(category.check, category, state)
-            if checked and label then table.insert(labels, label) end
+            if checked and label then
+                if category.ownLine then
+                    table.insert(ownLineLabels, label)
+                else
+                    table.insert(labels, label)
+                end
+            end
         end
     end
-    return labels
+    return labels, ownLineLabels
 end
 
 local function MaybeRemind()
     local state, dead = CollectState()
     if dead or not state then return end
-    local labels = MissingLabels(state)
-    if #labels == 0 then return end
+    local labels, ownLineLabels = MissingLabels(state)
+    if #labels == 0 and #ownLineLabels == 0 then return end
     if lastReminderAt and GetTime() - lastReminderAt < GetInterval() * 60 then return end
     lastReminderAt = GetTime()
-    ChatMessage("You're missing " .. table.concat(labels, " + "), 1.0, 0.6, 0.15)
+    local reminderLine = nil
+    if #labels > 0 then
+        reminderLine = "You're missing " .. table.concat(labels, " + ")
+    end
+    if #ownLineLabels > 0 then
+        local ownLineSentences = table.concat(ownLineLabels, " ")
+        reminderLine = reminderLine and (reminderLine .. ". " .. ownLineSentences) or ownLineSentences
+    end
+    ChatMessage(reminderLine, 1.0, 0.6, 0.15)
 end
 
 local settingsCategory
@@ -707,7 +802,7 @@ CATEGORIES = {
                         if not seen[itemName] then
                             seen[itemName] = true
                             table.insert(names, itemName)
-                            if #names >= MAX_BAGGED_ITEM_LABELS then break end
+                            if #names >= MAX_PIECE_LABELS then break end
                         end
                     end
                 end
@@ -768,6 +863,14 @@ CATEGORIES = {
         label = "Campfire buffs",
         check = function(_, state)
             return MissingFamily(CAMPFIRE_AURA_FAMILY, state) and "campfire" or nil
+        end,
+    },
+    {
+        id = "companionpet",
+        label = "Companion pet",
+        ownLine = true,
+        check = function()
+            return MissingCompanionPetPiece()
         end,
     },
     {
